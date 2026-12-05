@@ -169,7 +169,7 @@ class SharedTopicFDCAN
     {
       return UINT32_MAX;
     }
-    return LibXR::Timebase::GetMilliseconds().ToMillisecond() - last_ms;
+    return static_cast<uint32_t>(LibXR::Timebase::GetMilliseconds()) - last_ms;
   }
 
   bool IsOnline(uint32_t timeout_ms = 100U) const
@@ -229,9 +229,9 @@ class SharedTopicFDCAN
   {
     alignas(32) static AxiStorage s_storage __attribute__((section(".axi_ram")));
     static std::atomic<bool> s_claimed{false};
-    const bool expected = false;
+    bool expected = false;
     ASSERT(s_claimed.compare_exchange_strong(expected, true));
-    std::memset(&s_storage, 0, sizeof(s_storage));
+    s_storage = AxiStorage{};
     return &s_storage;
   }
 
@@ -453,8 +453,10 @@ class SharedTopicFDCAN
 
     if (delivered)
     {
+      const uint32_t now_ms =
+          static_cast<uint32_t>(static_cast<uint64_t>(now_us) / 1000ULL);
       rx_packet_cnt_.fetch_add(1U, std::memory_order_relaxed);
-      last_valid_rx_ms_.store(now_us.ToMillisecond(), std::memory_order_release);
+      last_valid_rx_ms_.store(now_ms, std::memory_order_release);
       has_valid_rx_.store(true, std::memory_order_release);
     }
     else
@@ -536,7 +538,8 @@ class SharedTopicFDCAN
     {
       static_cast<void>(tx_sem_.Wait(1));
       const auto now_us = LibXR::Timebase::GetMicroseconds();
-      const uint32_t now_ms = now_us.ToMillisecond();
+      const uint32_t now_ms =
+          static_cast<uint32_t>(static_cast<uint64_t>(now_us) / 1000ULL);
 
       for (size_t i = 0; i < SLOT_COUNT; ++i)
       {
