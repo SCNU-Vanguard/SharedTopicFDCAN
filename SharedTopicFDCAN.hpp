@@ -11,6 +11,7 @@ depends: []
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include <new>
 
 #include "can.hpp"
 #include "libxr_def.hpp"
@@ -227,12 +228,12 @@ class SharedTopicFDCAN
 
   static AxiStorage* AcquireStorage()
   {
-    alignas(32) static AxiStorage s_storage __attribute__((section(".axi_ram")));
+    alignas(32) static uint8_t s_storage_raw[sizeof(AxiStorage)]
+        __attribute__((section(".axi_ram")));
     static std::atomic<bool> s_claimed{false};
     bool expected = false;
     ASSERT(s_claimed.compare_exchange_strong(expected, true));
-    s_storage = AxiStorage{};
-    return &s_storage;
+    return ::new (static_cast<void*>(s_storage_raw)) AxiStorage{};
   }
 
   static uint8_t QuantizeDlcLen(uint8_t raw_len)
