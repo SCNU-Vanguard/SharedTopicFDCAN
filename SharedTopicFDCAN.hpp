@@ -39,6 +39,7 @@ class SharedTopicFDCAN
   static constexpr size_t CHUNK_PAYLOAD_BYTES = 63U;
   static constexpr size_t MAX_FRAME_BYTES = MAX_CHUNKS * CHUNK_PAYLOAD_BYTES;  // 252 B
   static constexpr size_t RX_QUEUE_CAPACITY = 64U;
+  static constexpr size_t AxiStorageBytes();
 
   /// 接收端 Topic 配置 / RX Topic configuration
   struct TopicConfig
@@ -226,15 +227,7 @@ class SharedTopicFDCAN
     RxSlotState rx_slots[SLOT_COUNT]{};
   };
 
-  static AxiStorage* AcquireStorage()
-  {
-    alignas(32) static uint8_t s_storage_raw[sizeof(AxiStorage)]
-        __attribute__((section(".axi_ram")));
-    static std::atomic<bool> s_claimed{false};
-    bool expected = false;
-    ASSERT(s_claimed.compare_exchange_strong(expected, true));
-    return ::new (static_cast<void*>(s_storage_raw)) AxiStorage{};
-  }
+  static inline AxiStorage* AcquireStorage();
 
   static uint8_t QuantizeDlcLen(uint8_t raw_len)
   {
@@ -652,3 +645,19 @@ class SharedTopicFDCAN
   std::atomic<uint32_t> rx_drop_cnt_{0U};
   std::atomic<uint32_t> rx_timeout_cnt_{0U};
 };
+
+constexpr size_t SharedTopicFDCAN::AxiStorageBytes() { return sizeof(AxiStorage); }
+
+namespace shared_topic_fdcan_detail
+{
+alignas(32) static uint8_t g_axi_storage_raw[SharedTopicFDCAN::AxiStorageBytes()]
+    __attribute__((section(".axi_ram")));
+static std::atomic<bool> g_axi_storage_claimed{false};
+}  // namespace shared_topic_fdcan_detail
+
+inline SharedTopicFDCAN::AxiStorage* SharedTopicFDCAN::AcquireStorage()
+{
+  bool expected = false;
+  ASSERT(shared_topic_fdcan_detail::g_axi_storage_claimed.compare_exchange_strong(expected, true));
+  return ::new (static_cast<void*>(shared_topic_fdcan_detail::g_axi_storage_raw)) AxiStorage{};
+}
