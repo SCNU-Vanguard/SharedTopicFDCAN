@@ -201,7 +201,8 @@ class SharedTopicFDCAN
                      config.name);
         libxr_fatal_error(__FILE__, __LINE__, false);
       }
-      ASSERT(topic->data_.payload_size + LibXR::Topic::PACK_BASE_SIZE <= MAX_FRAME_BYTES);
+      ASSERT(LibXR::Topic(topic).PayloadSize() + LibXR::Topic::PACK_BASE_SIZE <=
+             MAX_FRAME_BYTES);
       server_.Register(topic);
     }
 
@@ -222,7 +223,7 @@ class SharedTopicFDCAN
         libxr_fatal_error(__FILE__, __LINE__, false);
       }
       const size_t max_pkt_size =
-          topic_handle->data_.payload_size + LibXR::Topic::PACK_BASE_SIZE;
+          LibXR::Topic(topic_handle).PayloadSize() + LibXR::Topic::PACK_BASE_SIZE;
       ASSERT(max_pkt_size <= MAX_FRAME_BYTES);
 
       storage_->tx_slots[config.slot_id].configured = true;
@@ -474,6 +475,8 @@ class SharedTopicFDCAN
       return;
     }
 
+    // 在互斥锁保护下覆盖写入该槽位 pending_buf（最新值覆盖策略），并唤醒发送线程
+    // Overwrite the slot's pending_buf under tx_mutex_ (latest-wins) and wake TX thread
     const auto now_us = LibXR::Timebase::GetMicroseconds();
     {
       LibXR::Mutex::LockGuard lock(tx_mutex_);
@@ -513,6 +516,8 @@ class SharedTopicFDCAN
       return;
     }
 
+    // ISR 侧单生产者无锁入队：仅写 rx_ring[head] 后 release 更新 rx_head_，满则计溢丢弃
+    // ISR SPSC lock-free push: write rx_ring[head], release rx_head_, drop on full
     const uint32_t head = rx_head_.load(std::memory_order_relaxed);
     const uint32_t next_head = (head + 1U) & (RX_QUEUE_CAPACITY - 1U);
     if (next_head == rx_tail_.load(std::memory_order_acquire))
@@ -625,6 +630,9 @@ class SharedTopicFDCAN
     const size_t offset = static_cast<size_t>(chunk_idx) * CHUNK_PAYLOAD_BYTES;
     const uint8_t chunk_bit = static_cast<uint8_t>(1U << chunk_idx);
 
+    // 重复分片到达时校对长度与载荷一致性；不一致则作废当前序列以防跨帧拼接
+    // On duplicate chunk arrival, verify matching length and payload; mismatch aborts
+    // sequence
     if ((slot.rx_mask & chunk_bit) != 0U)
     {
       const bool len_mismatch =
@@ -638,6 +646,8 @@ class SharedTopicFDCAN
       return;
     }
 
+    // 乱序按 chunk_idx * 63 偏移写入重组缓冲，收齐 expected_mask 后校验包头并提交 Server
+    // Place chunk at chunk_idx * 63 offset; deliver once rx_mask == expected_mask
     std::memcpy(&slot.buf[offset], &pack.data[1], copy_len);
     slot.rx_mask |= chunk_bit;
     if ((chunk_idx + 1U) == total_chunks)
@@ -749,6 +759,9 @@ class SharedTopicFDCAN
       return false;
     }
 
+    // 待发包陈旧超时则丢弃；未达 min_period_ms 时保留 pending_buf 限频等待下一拍
+    // Drop stale pending frame; hold pending_buf for rate-limiting if min_period_ms not
+    // elapsed
     if ((now_us - slot.pending_stamp_us).ToMillisecond() > stale_timeout_ms_)
     {
       slot.pending_valid = false;
@@ -761,6 +774,9 @@ class SharedTopicFDCAN
       return false;
     }
 
+    // 提升至 inflight_buf 并递增 5-bit 槽位序号，释放 pending 区以接收新发布数据
+    // Promote to inflight_buf with incremented 5-bit slot_seq so pending_buf can accept
+    // updates
     std::memcpy(slot.inflight_buf, slot.pending_buf, slot.pending_len);
     slot.inflight_len = slot.pending_len;
     slot.pending_valid = false;
@@ -788,6 +804,8 @@ class SharedTopicFDCAN
       const uint32_t now_ms =
           static_cast<uint32_t>(static_cast<uint64_t>(now_us) / 1000ULL);
 
+      // 按槽位序号 0..7 固定优先级轮询仲裁；低槽号优先推进待发/在途分片
+      // Fixed-priority slot scan (0..7) arbitrates pending promotion and chunk TX
       for (size_t i = 0; i < SLOT_COUNT; ++i)
       {
         TxMailbox& slot = storage_->tx_slots[i];
@@ -831,6 +849,8 @@ class SharedTopicFDCAN
                                               ((slot.total_chunks - 1U) & 0x07U));
           std::memcpy(&pack.data[1], &slot.inflight_buf[offset], payload_len);
 
+          // 总线邮箱满时保留当前 chunk_idx 并退出本槽循环，待下一轮继续补发
+          // On TX queue backpressure, keep chunk_idx and yield until next wake
           if (fdcan_->AddMessage(pack) != LibXR::ErrorCode::OK)
           {
             tx_full_cnt_.fetch_add(1U, std::memory_order_relaxed);
