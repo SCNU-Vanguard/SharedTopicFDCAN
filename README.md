@@ -4,9 +4,9 @@
 
 ## 1. 模块作用 / Purpose
 
-`SharedTopicFDCAN` 基于 FDCAN（单帧最大 64 B 载荷）构建跨板 `LibXR::Topic` 双向多路复用桥接。模块提供最多 8 个固定发送槽位与 8 个乱序分片重组接收槽位（单 Topic 最大支持 `4 × 63 = 252` B），采用 ISR 单生产者单消费者无锁环形队列 `rx_ring`、独立 RX/TX 线程以及放置于 `.axi_ram` 静态存储区的收发槽池完成多 Topic 原子透传，并在 `RamFS` 中注册 `shared_fdcan:<name>` 在线诊断命令。
+`SharedTopicFDCAN` 基于 FDCAN（单帧最大 64 B 载荷）构建跨板 `LibXR::Topic` 双向多路复用桥接。模块提供最多 8 个固定发送槽位与 8 个乱序分片重组接收槽位（单 Topic 最大支持 `4 × 63 = 252` B），采用 ISR 单生产者单消费者无锁环形队列 `rx_ring`、独立 RX/TX 线程以及构造时动态分配的收发槽池完成多 Topic 原子透传，并在 `RamFS` 中注册 `shared_fdcan:<name>` 在线诊断命令。
 
-`SharedTopicFDCAN` provides a bidirectional `LibXR::Topic` cross-board bridge over CAN-FD (up to 64 B payload per frame). It supports up to 8 fixed TX slots and 8 out-of-order reassembly RX slots (up to `252` B packed Topic packet), combines a lock-free SPSC ISR ring buffer `rx_ring`, dedicated RX and TX worker threads, and static `.axi_ram` slot storage, and registers the `shared_fdcan:<name>` diagnostic command in `RamFS`.
+`SharedTopicFDCAN` provides a bidirectional `LibXR::Topic` cross-board bridge over CAN-FD (up to 64 B payload per frame). It supports up to 8 fixed TX slots and 8 out-of-order reassembly RX slots (up to `252` B packed Topic packet), combines a lock-free SPSC ISR ring buffer `rx_ring`, dedicated RX and TX worker threads, and dynamically allocated slot storage on construction, and registers the `shared_fdcan:<name>` diagnostic command in `RamFS`.
 
 ## 2. 控制路径与约定 / Control Paths and Conventions
 
@@ -100,8 +100,8 @@ modules:
 
 依赖模块：`LibXR`。
 
-硬件与 BSP 要求：启用具备可变波特率与 64 B 帧长支持的 FDCAN 外设（例如 STM32H7 `fdcan3`），并提供 `.axi_ram` 段以承载静态收发缓冲池；同一工程按单实例方式构造与运行。
+硬件与 BSP 要求：启用具备可变波特率与 64 B 帧长支持的 FDCAN 外设（例如 `fdcan3`）；模块内部收发槽池在构造时通过 `new` 动态分配，可按独立基址创建多个桥接实例。
 
 Module dependency: `LibXR`.
 
-Hardware and BSP requirements: a CAN-FD peripheral supporting flexible data rate and 64 B payloads (such as STM32H7 `fdcan3`) and an `.axi_ram` linker section for the static TX/RX pools; run as a single instance per firmware project.
+Hardware and BSP requirements: a CAN-FD peripheral supporting flexible data rate and 64 B payloads (such as `fdcan3`); the internal RX/TX pools are dynamically allocated on construction via `new`, allowing multiple bridge instances with distinct base IDs.

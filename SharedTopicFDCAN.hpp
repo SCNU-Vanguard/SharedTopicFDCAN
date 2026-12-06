@@ -12,7 +12,6 @@ depends: []
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
-#include <new>
 
 #include "can.hpp"
 #include "crc.hpp"
@@ -32,10 +31,11 @@ depends: []
  *
  * @note 11-bit CAN ID 布局: `base_id | (slot_id << 3) | chunk_idx`；
  *       每片首字节元头: `((slot_seq & 0x1F) << 3) | ((total_chunks - 1) & 0x07)`；
- *       内部环形队列与收发槽池存放于 `.axi_ram` 静态存储区（单实例独占）。
+ *       内部环形队列与收发槽池在构造时通过 `new` 动态分配，无平台硬件段依赖。
  *       11-bit CAN ID layout: `base_id | (slot_id << 3) | chunk_idx`;
  *       chunk byte-0 metadata: `((slot_seq & 0x1F) << 3) | ((total_chunks - 1) & 0x07)`;
- *       RX ring and slot pools reside in static `.axi_ram` storage (single instance).
+ *       RX ring and slot pools are dynamically allocated on construction without
+ *       platform-specific linker sections.
  */
 class SharedTopicFDCAN
 {
@@ -51,15 +51,6 @@ class SharedTopicFDCAN
       CHUNK_PAYLOAD_BYTES;  ///< 单 Topic 最大包长（252 B） Max Topic packet bytes (252 B)
   static constexpr size_t RX_QUEUE_CAPACITY =
       64U;  ///< ISR 无锁环形队列深度 ISR SPSC ring queue capacity
-
-  /**
-   * @brief 返回静态 AXI SRAM 存储区占用的字节数。
-   *        Return the static AXI SRAM storage size in bytes.
-   *
-   * @return `AxiStorage` 结构体字节大小。
-   *         Size of `AxiStorage` in bytes.
-   */
-  static constexpr size_t AxiStorageBytes();
 
   /**
    * @brief 接收端 Topic 配置。
@@ -173,8 +164,9 @@ class SharedTopicFDCAN
         stale_timeout_ms_(stale_timeout_ms),
         server_(MAX_FRAME_BYTES),
         cmd_file_(InitCmdFile(name)),
-        storage_(AcquireStorage())
+        storage_(new Storage{})
   {
+    ASSERT(storage_ != nullptr);
     ASSERT((tx_base_id_ & 0x3FU) == 0U);
     ASSERT((rx_base_id_ & 0x3FU) == 0U);
     ASSERT(tx_base_id_ != rx_base_id_);
@@ -355,10 +347,10 @@ class SharedTopicFDCAN
   };
 
   /**
-   * @brief 放置于 AXI SRAM 的静态收发缓冲池集合。
-   *        Static RX/TX buffer pool collection placed in AXI SRAM.
+   * @brief 动态分配的收发缓冲池集合。
+   *        Heap-allocated RX/TX buffer pool collection.
    */
-  struct AxiStorage
+  struct Storage
   {
     LibXR::FDCAN::FDPack
         rx_ring[RX_QUEUE_CAPACITY]{};  ///< ISR 单生产者单消费者接收环形队列 ISR SPSC RX
@@ -367,16 +359,6 @@ class SharedTopicFDCAN
     RxSlotState
         rx_slots[SLOT_COUNT]{};  ///< 接收槽位重组状态数组 RX slot reassembly array
   };
-
-  /**
-   * @brief 获取并初始化静态 AXI SRAM 存储区指针（在 `.cpp` 中实现）。
-   *        Acquire and placement-construct the static AXI SRAM storage (defined in
-   * `.cpp`).
-   *
-   * @return 指向 `AxiStorage` 实例的指针。
-   *         Pointer to the `AxiStorage` instance.
-   */
-  static AxiStorage* AcquireStorage();
 
   /**
    * @brief 格式化实例诊断命令名并创建对应的 RamFS 文件对象。
@@ -909,7 +891,7 @@ class SharedTopicFDCAN
   LibXR::Topic::Server server_;  ///< 本地接收 Topic 分发服务 Local RX Topic server
   char cmd_name_[32]{};  ///< 格式化后的 RamFS 命令名称 Formatted RamFS command name
   LibXR::RamFS::File cmd_file_;  ///< RamFS 诊断命令文件对象 RamFS diagnostic command file
-  AxiStorage* storage_;  ///< AXI SRAM 静态收发存储区指针 Pointer to AXI SRAM storage
+  Storage* storage_;             ///< 动态收发缓冲池指针 Pointer to RX/TX slot storage
 
   LibXR::Mutex
       tx_mutex_;  ///< 保护 TX 槽位 pending 区互斥锁 Mutex protecting TX pending buffers
@@ -944,12 +926,3 @@ class SharedTopicFDCAN
   std::atomic<uint32_t> rx_timeout_cnt_{
       0U};  ///< 接收分片重组超时计数 RX reassembly timeout counter
 };
-
-/**
- * @brief 返回 `AxiStorage` 占用的静态 AXI SRAM 字节数。
- *        Return the static AXI SRAM byte size of `AxiStorage`.
- *
- * @return `sizeof(AxiStorage)` 字节数。
- *         Byte size of `AxiStorage`.
- */
-inline constexpr size_t SharedTopicFDCAN::AxiStorageBytes() { return sizeof(AxiStorage); }
