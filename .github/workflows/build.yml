@@ -1,0 +1,14 @@
+name: Module CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    uses: xrobot-org/XRobot/.github/workflows/module-ci.yml@v1
+    with:
+      template-args: '[]'
+      sources: |
+        https://scnu-vanguard.github.io/vanguard-modules/index.yaml

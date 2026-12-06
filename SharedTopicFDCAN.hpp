@@ -9,11 +9,13 @@ depends: []
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <initializer_list>
 #include <new>
 
 #include "can.hpp"
+#include "crc.hpp"
 #include "libxr_def.hpp"
 #include "libxr_type.hpp"
 #include "logger.hpp"
@@ -28,42 +30,107 @@ depends: []
  * @brief 基于 FDCAN 11-bit ID 槽位编码的通用跨板多 Topic 收发桥接模块。
  *        Generic CAN-FD multi-Topic cross-board bridge using 11-bit slot/chunk IDs.
  *
- * 11-bit CAN ID 布局: `base_id | (slot_id << 3) | chunk_idx`
- * 每片首字节元头: `((slot_seq & 0x1F) << 3) | ((total_chunks - 1) & 0x07)`
+ * @note 11-bit CAN ID 布局: `base_id | (slot_id << 3) | chunk_idx`；
+ *       每片首字节元头: `((slot_seq & 0x1F) << 3) | ((total_chunks - 1) & 0x07)`；
+ *       内部环形队列与收发槽池存放于 `.axi_ram` 静态存储区（单实例独占）。
+ *       11-bit CAN ID layout: `base_id | (slot_id << 3) | chunk_idx`;
+ *       chunk byte-0 metadata: `((slot_seq & 0x1F) << 3) | ((total_chunks - 1) & 0x07)`;
+ *       RX ring and slot pools reside in static `.axi_ram` storage (single instance).
  */
 class SharedTopicFDCAN
 {
  public:
-  static constexpr size_t SLOT_COUNT = 8U;
-  static constexpr size_t MAX_CHUNKS = 4U;
-  static constexpr size_t CHUNK_PAYLOAD_BYTES = 63U;
-  static constexpr size_t MAX_FRAME_BYTES = MAX_CHUNKS * CHUNK_PAYLOAD_BYTES;  // 252 B
-  static constexpr size_t RX_QUEUE_CAPACITY = 64U;
+  static constexpr size_t SLOT_COUNT =
+      8U;  ///< 固定 TX/RX 槽位上限 Fixed TX/RX slot pool capacity
+  static constexpr size_t MAX_CHUNKS =
+      4U;  ///< 单帧最大分片数 Max chunks per Topic packet
+  static constexpr size_t CHUNK_PAYLOAD_BYTES =
+      63U;  ///< 每片有效载荷字节数 Payload bytes per FD chunk
+  static constexpr size_t MAX_FRAME_BYTES =
+      MAX_CHUNKS *
+      CHUNK_PAYLOAD_BYTES;  ///< 单 Topic 最大包长（252 B） Max Topic packet bytes (252 B)
+  static constexpr size_t RX_QUEUE_CAPACITY =
+      64U;  ///< ISR 无锁环形队列深度 ISR SPSC ring queue capacity
+
+  /**
+   * @brief 返回静态 AXI SRAM 存储区占用的字节数。
+   *        Return the static AXI SRAM storage size in bytes.
+   *
+   * @return `AxiStorage` 结构体字节大小。
+   *         Size of `AxiStorage` in bytes.
+   */
   static constexpr size_t AxiStorageBytes();
 
-  /// 接收端 Topic 配置 / RX Topic configuration
+  /**
+   * @brief 接收端 Topic 配置。
+   *        RX Topic configuration.
+   */
   struct TopicConfig
   {
-    const char* name;
-    const char* domain = "libxr_def_domain";
+    const char* name;                         ///< Topic 名称 Topic name
+    const char* domain = "libxr_def_domain";  ///< Topic 所属域名称 Topic domain name
 
+    /**
+     * @brief 以默认域构造接收 Topic 配置。
+     *        Construct an RX Topic configuration in the default domain.
+     *
+     * @param name Topic 名称。
+     *             Topic name.
+     */
     TopicConfig(const char* name) : name(name) {}
+
+    /**
+     * @brief 指定域名构造接收 Topic 配置。
+     *        Construct an RX Topic configuration with an explicit domain.
+     *
+     * @param name Topic 名称。
+     *             Topic name.
+     * @param domain Topic 所属域名称。
+     *               Topic domain name.
+     */
     TopicConfig(const char* name, const char* domain) : name(name), domain(domain) {}
   };
 
-  /// 发送端固定槽位绑定配置 / TX fixed-slot Topic configuration
+  /**
+   * @brief 发送端固定槽位绑定配置。
+   *        TX fixed-slot Topic configuration.
+   */
   struct SlotTopicConfig
   {
-    const char* name;
-    uint8_t slot_id;
-    uint32_t min_period_ms = 0U;
-    const char* domain = "libxr_def_domain";
+    const char* name;             ///< Topic 名称 Topic name
+    uint8_t slot_id;              ///< 绑定发送槽号（0~7） Bound TX slot index (0..7)
+    uint32_t min_period_ms = 0U;  ///< 最小发送间隔（ms） Minimum TX interval (ms)
+    const char* domain = "libxr_def_domain";  ///< Topic 所属域名称 Topic domain name
 
+    /**
+     * @brief 以默认域构造发送槽 Topic 配置。
+     *        Construct a TX slot Topic configuration in the default domain.
+     *
+     * @param name Topic 名称。
+     *             Topic name.
+     * @param slot_id 绑定发送槽号（0~7）。
+     *                Bound TX slot index (0..7).
+     * @param min_period_ms 最小发送间隔（ms），默认为 `0`。
+     *                      Minimum TX interval in ms, defaults to `0`.
+     */
     SlotTopicConfig(const char* name, uint8_t slot_id, uint32_t min_period_ms = 0U)
         : name(name), slot_id(slot_id), min_period_ms(min_period_ms)
     {
     }
 
+    /**
+     * @brief 指定域名构造发送槽 Topic 配置。
+     *        Construct a TX slot Topic configuration with an explicit domain.
+     *
+     * @param name Topic 名称。
+     *             Topic name.
+     * @param slot_id 绑定发送槽号（0~7）。
+     *                Bound TX slot index (0..7).
+     * @param min_period_ms 最小发送间隔（ms）。
+     *                      Minimum TX interval in ms.
+     * @param domain Topic 所属域名称。
+     *               Topic domain name.
+     */
     SlotTopicConfig(const char* name, uint8_t slot_id, uint32_t min_period_ms,
                     const char* domain)
         : name(name), slot_id(slot_id), min_period_ms(min_period_ms), domain(domain)
@@ -71,6 +138,30 @@ class SharedTopicFDCAN
     }
   };
 
+  /**
+   * @brief 构造 SharedTopicFDCAN 桥接模块，绑定 FDCAN 过滤窗口、注册收发 Topic
+   *        并启动收发线程。
+   *        Construct SharedTopicFDCAN bridge, register the FDCAN filter window, bind
+   *        RX/TX Topics, and start RX/TX worker threads.
+   *
+   * @param fdcan 绑定的 FDCAN 外设引用。
+   *              Bound FDCAN peripheral reference.
+   * @param ramfs RamFS 诊断文件系统引用（注册 `shared_fdcan:<name>` 命令）。
+   *              RamFS instance for registering the `shared_fdcan:<name>` command.
+   * @param name 实例后缀名，用于生成 RamFS 命令名称。
+   *             Instance suffix used to form the RamFS command name.
+   * @param tx_base_id 发送基址 ID（须 0x40 对齐）。
+   *                   64-ID aligned TX base ID.
+   * @param rx_base_id 接收基址 ID（须 0x40 对齐且与 `tx_base_id` 不同）。
+   *                   64-ID aligned RX base ID distinct from `tx_base_id`.
+   * @param tx_topics 发送 Topic 与槽位映射配置列表。
+   *                  Initializer list of TX slot Topic bindings.
+   * @param rx_topics 接收 Topic 配置列表。
+   *                  Initializer list of RX Topic subscriptions.
+   * @param stale_timeout_ms 分片重组与发送等待陈旧超时阈值（ms）。
+   *                         Stale timeout threshold in ms for RX reassembly and TX
+   * pending.
+   */
   SharedTopicFDCAN(LibXR::FDCAN& fdcan, LibXR::RamFS& ramfs, const char* name = "fdcan3",
                    uint32_t tx_base_id = 0x100U, uint32_t rx_base_id = 0x140U,
                    std::initializer_list<SlotTopicConfig> tx_topics = {},
@@ -81,15 +172,15 @@ class SharedTopicFDCAN
         rx_base_id_(rx_base_id),
         stale_timeout_ms_(stale_timeout_ms),
         server_(MAX_FRAME_BYTES),
-        cmd_name_(new char[sizeof("shared_fdcan:") + std::strlen(name)]),
-        cmd_file_((std::strcpy(cmd_name_, "shared_fdcan:"),
-                   std::strcpy(cmd_name_ + std::strlen("shared_fdcan:"), name),
-                   LibXR::RamFS::CreateFile(cmd_name_, CommandFunc, this))),
+        cmd_file_(InitCmdFile(name)),
         storage_(AcquireStorage())
   {
     ASSERT((tx_base_id_ & 0x3FU) == 0U);
     ASSERT((rx_base_id_ & 0x3FU) == 0U);
     ASSERT(tx_base_id_ != rx_base_id_);
+
+    // 预热 CRC8 查找表，保证 Topic::Server 与 PackRaw 后续无竞争
+    static_cast<void>(LibXR::CRC8::Calculate(nullptr, 0U));
 
     // 配置 FDCAN 自动重传（仅修改 mode.one_shot = false 与 fd_mode，不改变位时序）
     LibXR::FDCAN::Configuration fd_cfg{};
@@ -149,8 +240,7 @@ class SharedTopicFDCAN
 
     auto rx_cb = LibXR::FDCAN::CallbackFD::Create(
         [](bool in_isr, SharedTopicFDCAN* self, const LibXR::FDCAN::FDPack& pack)
-        { self->OnFdRx(in_isr, pack); },
-        this);
+        { self->OnFdRx(in_isr, pack); }, this);
     fdcan_->Register(rx_cb, LibXR::FDCAN::Type::STANDARD,
                      LibXR::FDCAN::FilterMode::ID_RANGE, rx_base_id_,
                      rx_base_id_ + 0x3FU);
@@ -158,12 +248,22 @@ class SharedTopicFDCAN
     ramfs.Add(cmd_file_);
 
     rx_thread_.Create<SharedTopicFDCAN*>(this, RxThread, "fdcan_rx", 2048,
-                                          LibXR::Thread::Priority::HIGH);
+                                         LibXR::Thread::Priority::HIGH);
     tx_thread_.Create<SharedTopicFDCAN*>(this, TxThread, "fdcan_tx", 2048,
-                                          LibXR::Thread::Priority::HIGH);
+                                         LibXR::Thread::Priority::HIGH);
   }
 
-  /// 查询最近一次成功接收并校验交付包的年龄（ms）；未曾收到返回 UINT32_MAX
+  SharedTopicFDCAN(const SharedTopicFDCAN&) = delete;
+  SharedTopicFDCAN& operator=(const SharedTopicFDCAN&) = delete;
+
+  /**
+   * @brief 查询最近一次成功接收并校验交付包的年龄（ms）；未曾收到返回 `UINT32_MAX`。
+   *        Get the age in milliseconds since the last verified RX packet delivery;
+   *        returns `UINT32_MAX` if no valid packet has ever been received.
+   *
+   * @return 距离最近有效接收的毫秒数，或 `UINT32_MAX`。
+   *         Elapsed milliseconds since the last valid RX, or `UINT32_MAX`.
+   */
   uint32_t GetLastValidRxAgeMs() const
   {
     const uint32_t last_ms = last_valid_rx_ms_.load(std::memory_order_acquire);
@@ -174,61 +274,134 @@ class SharedTopicFDCAN
     return static_cast<uint32_t>(LibXR::Timebase::GetMilliseconds()) - last_ms;
   }
 
+  /**
+   * @brief 查询最近一次有效接收是否在给定超时阈值内。
+   *        Check whether a valid packet arrived within `timeout_ms`.
+   *
+   * @param timeout_ms 超时阈值（ms）。
+   *                   Online timeout threshold in milliseconds.
+   * @return `true` 表示链路在线，`false` 表示超时或未收到数据。
+   *         `true` if online within `timeout_ms`, `false` otherwise.
+   */
   bool IsOnline(uint32_t timeout_ms = 100U) const
   {
     return GetLastValidRxAgeMs() <= timeout_ms;
   }
 
+  /**
+   * @brief 监控周期空钩子，保留以适配统一模块接口。
+   *        Empty periodic monitor hook kept for uniform module interface compatibility.
+   */
   void OnMonitor() {}
 
  private:
+  /**
+   * @brief Topic 回调绑定上下文信息。
+   *        Callback context passed to Topic subscription handlers.
+   */
   struct CallbackInfo
   {
-    SharedTopicFDCAN* self;
-    LibXR::Topic::TopicHandle topic;
-    uint8_t slot_id;
+    SharedTopicFDCAN* self;           ///< 所属桥接实例指针 Owning bridge instance pointer
+    LibXR::Topic::TopicHandle topic;  ///< 关联的 Topic 句柄 Associated Topic handle
+    uint8_t slot_id;                  ///< 绑定的发送槽号 Bound TX slot index
   };
 
+  /**
+   * @brief 单个发送槽位的双缓冲邮箱状态（待发覆盖区 + 在途分片状态）。
+   *        Double-buffered TX mailbox state for one slot (pending + inflight).
+   */
   struct TxMailbox
   {
-    bool configured = false;
-    uint32_t min_period_ms = 0U;
-    bool pending_valid = false;
-    size_t pending_len = 0U;
-    LibXR::MicrosecondTimestamp pending_stamp_us = 0U;
-    uint32_t last_tx_ms = 0U;
-    uint8_t pending_buf[MAX_FRAME_BYTES]{};
+    bool configured = false;      ///< 槽位是否已配置绑定 Topic Whether slot is configured
+    uint32_t min_period_ms = 0U;  ///< 最小发送间隔（ms） Minimum TX period (ms)
+    bool pending_valid =
+        false;                ///< 待发送区是否有有效数据 Whether pending buffer is valid
+    size_t pending_len = 0U;  ///< 待发送数据包长度（B） Pending packet length (B)
+    LibXR::MicrosecondTimestamp pending_stamp_us =
+        0U;                    ///< 待发送入队微秒时间戳 Pending enqueue timestamp (us)
+    uint32_t last_tx_ms = 0U;  ///< 上次启动发送的毫秒时刻 Last TX start timestamp (ms)
+    uint8_t pending_buf[MAX_FRAME_BYTES]{};  ///< 待发送打包数据缓冲区 Pending packed
+                                             ///< packet buffer
 
-    bool inflight_active = false;
-    uint8_t slot_seq = 0U;
-    uint8_t total_chunks = 0U;
-    uint8_t chunk_idx = 0U;
-    size_t inflight_len = 0U;
-    LibXR::MicrosecondTimestamp inflight_start_us = 0U;
-    uint8_t inflight_buf[MAX_FRAME_BYTES]{};
+    bool inflight_active = false;  ///< 当前是否正在分片发送 Whether inflight TX is active
+    uint8_t slot_seq =
+        0U;  ///< 5 位发送序列号（0..31） 5-bit slot sequence number (0..31)
+    uint8_t total_chunks = 0U;  ///< 本帧总分片数 Total chunk count for current frame
+    uint8_t chunk_idx = 0U;     ///< 下一个待入队的分片下标 Next chunk index to enqueue
+    size_t inflight_len = 0U;   ///< 在途数据包总字节数 Inflight packet byte length
+    LibXR::MicrosecondTimestamp inflight_start_us =
+        0U;  ///< 在途发送起始微秒时间戳 Inflight start timestamp (us)
+    uint8_t inflight_buf[MAX_FRAME_BYTES]{};  ///< 在途分片源数据缓冲区 Inflight packet
+                                              ///< data buffer
   };
 
+  /**
+   * @brief 单个接收槽位的分片重组状态机。
+   *        Per-slot RX chunk reassembly state.
+   */
   struct RxSlotState
   {
-    bool active = false;
-    uint8_t seq = 0U;
-    uint8_t total_chunks = 0U;
-    uint8_t expected_mask = 0U;
-    uint8_t rx_mask = 0U;
-    uint8_t last_len = 0U;
-    LibXR::MicrosecondTimestamp first_rx_us = 0U;
-    uint8_t buf[MAX_FRAME_BYTES]{};
+    bool active = false;         ///< 当前槽位是否处于重组中 Whether reassembly is active
+    uint8_t seq = 0U;            ///< 当前重组的 5 位序列号 Active 5-bit sequence number
+    uint8_t total_chunks = 0U;   ///< 期望总分片数 Expected total chunk count
+    uint8_t expected_mask = 0U;  ///< 期望收齐的分片位掩码 Expected chunk bitmask
+    uint8_t rx_mask = 0U;        ///< 已收到的分片位掩码 Received chunk bitmask
+    uint8_t last_len = 0U;  ///< 末片 FDCAN 帧长（含 1 B 元头） Final chunk FDCAN length
+    LibXR::MicrosecondTimestamp first_rx_us =
+        0U;  ///< 本序列首片到达时间 First chunk RX timestamp (us)
+    uint8_t
+        buf[MAX_FRAME_BYTES]{};  ///< 分片重组载荷缓冲区 Chunk reassembly payload buffer
   };
 
+  /**
+   * @brief 放置于 AXI SRAM 的静态收发缓冲池集合。
+   *        Static RX/TX buffer pool collection placed in AXI SRAM.
+   */
   struct AxiStorage
   {
-    LibXR::FDCAN::FDPack rx_ring[RX_QUEUE_CAPACITY]{};
-    TxMailbox tx_slots[SLOT_COUNT]{};
-    RxSlotState rx_slots[SLOT_COUNT]{};
+    LibXR::FDCAN::FDPack
+        rx_ring[RX_QUEUE_CAPACITY]{};  ///< ISR 单生产者单消费者接收环形队列 ISR SPSC RX
+                                       ///< ring buffer
+    TxMailbox tx_slots[SLOT_COUNT]{};  ///< 发送槽位邮箱数组 TX slot mailbox array
+    RxSlotState
+        rx_slots[SLOT_COUNT]{};  ///< 接收槽位重组状态数组 RX slot reassembly array
   };
 
-  static inline AxiStorage* AcquireStorage();
+  /**
+   * @brief 获取并初始化静态 AXI SRAM 存储区指针（在 `.cpp` 中实现）。
+   *        Acquire and placement-construct the static AXI SRAM storage (defined in
+   * `.cpp`).
+   *
+   * @return 指向 `AxiStorage` 实例的指针。
+   *         Pointer to the `AxiStorage` instance.
+   */
+  static AxiStorage* AcquireStorage();
 
+  /**
+   * @brief 格式化实例诊断命令名并创建对应的 RamFS 文件对象。
+   *        Format the instance diagnostic command name and create the RamFS file object.
+   *
+   * @param name 实例后缀名（为空时回退 `"fdcan"`）。
+   *             Instance suffix name (falls back to `"fdcan"` when null).
+   * @return 创建的 `RamFS::File` 对象。
+   *         Created `RamFS::File` object.
+   */
+  LibXR::RamFS::File InitCmdFile(const char* name)
+  {
+    const char* safe_name = (name != nullptr) ? name : "fdcan";
+    std::snprintf(cmd_name_, sizeof(cmd_name_), "shared_fdcan:%s", safe_name);
+    return LibXR::RamFS::CreateFile(cmd_name_, CommandFunc, this);
+  }
+
+  /**
+   * @brief 将原始字节长度向上量化为合法的 FDCAN DLC 字节长度。
+   *        Quantize a raw byte length upward to the nearest valid FDCAN DLC byte length.
+   *
+   * @param raw_len 原始载荷长度（含 1 字节元头）。
+   *                Raw frame byte length including the 1-byte metadata header.
+   * @return 量化后的 FDCAN DLC 长度（0..8, 12, 16, 20, 24, 32, 48, 64）。
+   *         Quantized FDCAN DLC byte length (0..8, 12, 16, 20, 24, 32, 48, 64).
+   */
   static uint8_t QuantizeDlcLen(uint8_t raw_len)
   {
     if (raw_len <= 8U)
@@ -262,6 +435,20 @@ class SharedTopicFDCAN
     return 64U;
   }
 
+  /**
+   * @brief Topic 发布回调：将绑定 Topic 的最新消息打包并覆盖写入对应发送槽位。
+   *        Topic publish callback that packs the latest message and overwrites the bound
+   *        TX slot pending buffer.
+   *
+   * @param in_isr 是否在中断上下文调用（若为 `true` 则丢弃并计数）。
+   *               Whether invoked from ISR context (dropped and counted if `true`).
+   * @param slot_id 目标发送槽号。
+   *                Target TX slot index.
+   * @param topic 发布消息的 Topic 句柄。
+   *              Handle of the published Topic.
+   * @param message 原始消息载荷视图与时间戳。
+   *                Raw message payload view and timestamp.
+   */
   void OnTopic(bool in_isr, uint8_t slot_id, LibXR::Topic::TopicHandle topic,
                const LibXR::Topic::RawMessageView& message)
   {
@@ -308,6 +495,16 @@ class SharedTopicFDCAN
     tx_sem_.Post();
   }
 
+  /**
+   * @brief FDCAN 接收回调：校验帧 ID 范围与长度后写入无锁环形队列并唤醒接收线程。
+   *        FDCAN RX callback: validates ID range and length, pushes into the lock-free
+   *        ring buffer, and signals the RX thread.
+   *
+   * @param in_isr 是否在中断上下文调用。
+   *               Whether invoked in ISR context.
+   * @param pack 接收到的 FDCAN 数据包。
+   *             Received FDCAN packet.
+   */
   void OnFdRx(bool in_isr, const LibXR::FDCAN::FDPack& pack)
   {
     if ((pack.type != LibXR::FDCAN::Type::STANDARD) || (pack.id < rx_base_id_) ||
@@ -329,9 +526,31 @@ class SharedTopicFDCAN
     rx_sem_.PostFromCallback(in_isr);
   }
 
+  /**
+   * @brief 接收线程入口静态跳板，转发调用实例成员 `RunRxLoop()`。
+   *        Static RX-thread entry trampoline forwarding to `RunRxLoop()`.
+   *
+   * @param self `SharedTopicFDCAN` 实例指针。
+   *             Pointer to the `SharedTopicFDCAN` instance.
+   */
   static void RxThread(SharedTopicFDCAN* self) { self->RunRxLoop(); }
+
+  /**
+   * @brief 发送线程入口静态跳板，转发调用实例成员 `RunTxLoop()`。
+   *        Static TX-thread entry trampoline forwarding to `RunTxLoop()`.
+   *
+   * @param self `SharedTopicFDCAN` 实例指针。
+   *             Pointer to the `SharedTopicFDCAN` instance.
+   */
   static void TxThread(SharedTopicFDCAN* self) { self->RunTxLoop(); }
 
+  /**
+   * @brief 扫描并清理所有超出 `stale_timeout_ms_` 未完成重组的接收槽位。
+   *        Scan and expire all active RX reassembly slots exceeding `stale_timeout_ms_`.
+   *
+   * @param now_us 当前主机微秒时间戳。
+   *               Current host microsecond timestamp.
+   */
   void ExpireRxSlots(LibXR::MicrosecondTimestamp now_us)
   {
     for (size_t i = 0; i < SLOT_COUNT; ++i)
@@ -347,6 +566,16 @@ class SharedTopicFDCAN
     }
   }
 
+  /**
+   * @brief 解析单片 FDCAN 报文并在收齐同一序列全部分片后重组提交给本地 `Topic::Server`。
+   *        Process a single FDCAN chunk, reassemble out-of-order chunks per slot, and
+   *        deliver complete packets to `Topic::Server`.
+   *
+   * @param pack 待处理的 FDCAN 接收报文。
+   *             Received FDCAN packet to process.
+   * @param now_us 当前主机微秒时间戳。
+   *               Current host microsecond timestamp.
+   */
   void ProcessRxPack(const LibXR::FDCAN::FDPack& pack, LibXR::MicrosecondTimestamp now_us)
   {
     const uint8_t slot_id = static_cast<uint8_t>((pack.id >> 3) & 0x07U);
@@ -459,6 +688,11 @@ class SharedTopicFDCAN
     }
   }
 
+  /**
+   * @brief 接收线程主循环：等待信号量唤醒，排空 SPSC 环形队列并定期淘汰超时分片槽。
+   *        Main RX thread loop: waits on the semaphore, drains the SPSC ring buffer, and
+   *        expires stale reassembly slots.
+   */
   void RunRxLoop()
   {
     while (true)
@@ -491,6 +725,20 @@ class SharedTopicFDCAN
     }
   }
 
+  /**
+   * @brief 尝试将指定发送槽位的待发消息提升为在途分片传输状态。
+   *        Try to promote a slot's pending message into an active inflight chunked
+   * transfer.
+   *
+   * @param slot_id 发送槽号（0..7）。
+   *                TX slot index (0..7).
+   * @param now_us 当前主机微秒时间戳。
+   *               Current host microsecond timestamp.
+   * @param now_ms 当前主机毫秒时间戳。
+   *               Current host millisecond timestamp.
+   * @return `true` 表示已成功启动新的一帧在途发送，`false` 表示条件未满足或已超时丢弃。
+   *         `true` if a new inflight transfer was started, `false` otherwise.
+   */
   bool TryStartNextInflight(size_t slot_id, LibXR::MicrosecondTimestamp now_us,
                             uint32_t now_ms)
   {
@@ -526,6 +774,11 @@ class SharedTopicFDCAN
     return true;
   }
 
+  /**
+   * @brief 发送线程主循环：轮询已配置槽位，推进分片发送并检测发送超时与总线背压。
+   *        Main TX thread loop: polls configured slots, transmits chunks, and handles TX
+   *        timeouts and bus backpressure.
+   */
   void RunTxLoop()
   {
     while (true)
@@ -574,8 +827,8 @@ class SharedTopicFDCAN
           const uint8_t raw_len = static_cast<uint8_t>(1U + payload_len);
           pack.len = QuantizeDlcLen(raw_len);
           std::memset(pack.data, 0, pack.len);
-          pack.data[0] = static_cast<uint8_t>(
-              ((slot.slot_seq & 0x1FU) << 3U) | ((slot.total_chunks - 1U) & 0x07U));
+          pack.data[0] = static_cast<uint8_t>(((slot.slot_seq & 0x1FU) << 3U) |
+                                              ((slot.total_chunks - 1U) & 0x07U));
           std::memcpy(&pack.data[1], &slot.inflight_buf[offset], payload_len);
 
           if (fdcan_->AddMessage(pack) != LibXR::ErrorCode::OK)
@@ -595,14 +848,28 @@ class SharedTopicFDCAN
     }
   }
 
+  /**
+   * @brief RamFS `shared_fdcan:<name>` 诊断命令回调，打印在线状态及收发统计计数。
+   *        RamFS `shared_fdcan:<name>` diagnostic command callback printing online status
+   *        and TX/RX counters.
+   *
+   * @param self `SharedTopicFDCAN` 实例指针。
+   *             Pointer to the `SharedTopicFDCAN` instance.
+   * @param argc 参数个数（未使用）。
+   *             Argument count (unused).
+   * @param argv 参数列表（未使用）。
+   *             Argument vector (unused).
+   * @return 恒返回 `0`。
+   *         Always returns `0`.
+   */
   static int CommandFunc(SharedTopicFDCAN* self, int argc, char** argv)
   {
     UNUSED(argc);
     UNUSED(argv);
-    LibXR::STDIO::Printf<"online=%d age_ms=%lu tx=%lu rx=%lu tx_full=%lu tx_ovw=%lu "
-                         "tx_to=%lu rx_ovf=%lu rx_drop=%lu rx_to=%lu\r\n">(
-        self->IsOnline() ? 1 : 0,
-        static_cast<unsigned long>(self->GetLastValidRxAgeMs()),
+    LibXR::STDIO::Printf<
+        "online=%d age_ms=%lu tx=%lu rx=%lu tx_full=%lu tx_ovw=%lu "
+        "tx_to=%lu rx_ovf=%lu rx_drop=%lu rx_to=%lu\r\n">(
+        self->IsOnline() ? 1 : 0, static_cast<unsigned long>(self->GetLastValidRxAgeMs()),
         static_cast<unsigned long>(self->tx_packet_cnt_.load()),
         static_cast<unsigned long>(self->rx_packet_cnt_.load()),
         static_cast<unsigned long>(self->tx_full_cnt_.load()),
@@ -614,50 +881,55 @@ class SharedTopicFDCAN
     return 0;
   }
 
-  LibXR::FDCAN* fdcan_;
-  uint32_t tx_base_id_;
-  uint32_t rx_base_id_;
-  uint32_t stale_timeout_ms_;
+  LibXR::FDCAN* fdcan_;        ///< 绑定的 FDCAN 外设指针 Bound FDCAN peripheral pointer
+  uint32_t tx_base_id_;        ///< 64-ID 对齐发送基址 ID 64-ID aligned TX base ID
+  uint32_t rx_base_id_;        ///< 64-ID 对齐接收基址 ID 64-ID aligned RX base ID
+  uint32_t stale_timeout_ms_;  ///< 收发陈旧超时阈值（ms） Stale timeout threshold (ms)
 
-  LibXR::Topic::Server server_;
-  char* cmd_name_;
-  LibXR::RamFS::File cmd_file_;
-  AxiStorage* storage_;
+  LibXR::Topic::Server server_;  ///< 本地接收 Topic 分发服务 Local RX Topic server
+  char cmd_name_[32]{};  ///< 格式化后的 RamFS 命令名称 Formatted RamFS command name
+  LibXR::RamFS::File cmd_file_;  ///< RamFS 诊断命令文件对象 RamFS diagnostic command file
+  AxiStorage* storage_;  ///< AXI SRAM 静态收发存储区指针 Pointer to AXI SRAM storage
 
-  LibXR::Mutex tx_mutex_;
-  LibXR::Semaphore tx_sem_;
-  LibXR::Semaphore rx_sem_;
-  LibXR::Thread rx_thread_;
-  LibXR::Thread tx_thread_;
+  LibXR::Mutex
+      tx_mutex_;  ///< 保护 TX 槽位 pending 区互斥锁 Mutex protecting TX pending buffers
+  LibXR::Semaphore tx_sem_;  ///< 发送线程唤醒信号量 TX worker wakeup semaphore
+  LibXR::Semaphore rx_sem_;  ///< 接收线程唤醒信号量 RX worker wakeup semaphore
+  LibXR::Thread rx_thread_;  ///< 接收重组线程 RX reassembly thread
+  LibXR::Thread tx_thread_;  ///< 发送分片线程 TX fragmentation thread
 
-  std::atomic<uint32_t> rx_head_{0U};
-  std::atomic<uint32_t> rx_tail_{0U};
-  std::atomic<bool> has_valid_rx_{false};
-  std::atomic<uint32_t> last_valid_rx_ms_{0U};
+  std::atomic<uint32_t> rx_head_{0U};  ///< 接收环形队列写指针 RX ring write index
+  std::atomic<uint32_t> rx_tail_{0U};  ///< 接收环形队列读指针 RX ring read index
+  std::atomic<bool> has_valid_rx_{
+      false};  ///< 是否曾成功交付过接收包 Whether any valid RX packet was delivered
+  std::atomic<uint32_t> last_valid_rx_ms_{
+      0U};  ///< 最近有效交付的毫秒时间戳 Last valid RX delivery timestamp (ms)
 
-  std::atomic<uint32_t> tx_packet_cnt_{0U};
-  std::atomic<uint32_t> tx_drop_cnt_{0U};
-  std::atomic<uint32_t> tx_overwrite_cnt_{0U};
-  std::atomic<uint32_t> tx_full_cnt_{0U};
-  std::atomic<uint32_t> tx_timeout_cnt_{0U};
-  std::atomic<uint32_t> rx_packet_cnt_{0U};
-  std::atomic<uint32_t> rx_overflow_cnt_{0U};
-  std::atomic<uint32_t> rx_drop_cnt_{0U};
-  std::atomic<uint32_t> rx_timeout_cnt_{0U};
+  std::atomic<uint32_t> tx_packet_cnt_{
+      0U};  ///< 成功发完的完整包计数 Completed TX packet counter
+  std::atomic<uint32_t> tx_drop_cnt_{
+      0U};  ///< 发送回调阶段丢包计数 TX callback drop counter
+  std::atomic<uint32_t> tx_overwrite_cnt_{
+      0U};  ///< 待发缓冲未发出即被覆盖次数 Pending buffer overwrite counter
+  std::atomic<uint32_t> tx_full_cnt_{
+      0U};  ///< FDCAN 发送邮箱满次数 FDCAN TX queue full counter
+  std::atomic<uint32_t> tx_timeout_cnt_{
+      0U};  ///< 发送陈旧超时放弃次数 TX stale timeout counter
+  std::atomic<uint32_t> rx_packet_cnt_{
+      0U};  ///< 成功重组并交付的包计数 Verified RX packet delivery counter
+  std::atomic<uint32_t> rx_overflow_cnt_{
+      0U};  ///< 接收环形队列溢出丢弃次数 RX ring overflow counter
+  std::atomic<uint32_t> rx_drop_cnt_{
+      0U};  ///< 接收校验或分片异常丢弃计数 RX validation/chunk drop counter
+  std::atomic<uint32_t> rx_timeout_cnt_{
+      0U};  ///< 接收分片重组超时计数 RX reassembly timeout counter
 };
 
-constexpr size_t SharedTopicFDCAN::AxiStorageBytes() { return sizeof(AxiStorage); }
-
-namespace shared_topic_fdcan_detail
-{
-alignas(32) static uint8_t g_axi_storage_raw[SharedTopicFDCAN::AxiStorageBytes()]
-    __attribute__((section(".axi_ram")));
-static std::atomic<bool> g_axi_storage_claimed{false};
-}  // namespace shared_topic_fdcan_detail
-
-inline SharedTopicFDCAN::AxiStorage* SharedTopicFDCAN::AcquireStorage()
-{
-  bool expected = false;
-  ASSERT(shared_topic_fdcan_detail::g_axi_storage_claimed.compare_exchange_strong(expected, true));
-  return ::new (static_cast<void*>(shared_topic_fdcan_detail::g_axi_storage_raw)) AxiStorage{};
-}
+/**
+ * @brief 返回 `AxiStorage` 占用的静态 AXI SRAM 字节数。
+ *        Return the static AXI SRAM byte size of `AxiStorage`.
+ *
+ * @return `sizeof(AxiStorage)` 字节数。
+ *         Byte size of `AxiStorage`.
+ */
+inline constexpr size_t SharedTopicFDCAN::AxiStorageBytes() { return sizeof(AxiStorage); }
